@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Inter, Literata, Unbounded } from "next/font/google";
 
 import { StageTransitionProvider } from "@/components/motion/stage-transition";
+import { VisitTracker } from "@/components/visits/visit-tracker";
 import "./globals.css";
 
 /**
@@ -105,6 +106,8 @@ export default function RootLayout({
       </head>
       <body>
         <StageTransitionProvider>{children}</StageTransitionProvider>
+        {/* Учёт посещений для отчёта маркетингу: ничего не рисует. */}
+        <VisitTracker />
       </body>
     </html>
   );

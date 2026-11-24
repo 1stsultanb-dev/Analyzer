@@ -57,6 +57,25 @@ function buildTargetUrl(request: NextRequest, path: string[]): string {
   return target.toString();
 }
 
+/**
+ * Адрес человека для бэкенда. До прокси запрос проходит Cloudflare и край
+ * Railway, и до бэкенда доходит уже адресом контейнера фронта. Бэкенд ждёт
+ * настоящий в `x-client-ip`: журнал действий «Финансов», ограничитель перебора
+ * паролей, учёт посещений. Раньше этот заголовок не ставил никто, и все трое
+ * видели один и тот же внутренний адрес.
+ *
+ * `cf-connecting-ip` ставит Cloudflare, и подделать его снаружи нельзя: свой
+ * заголовок с таким именем Cloudflare перезаписывает. Первый адрес из
+ * `x-forwarded-for` — запасной путь без Cloudflare (локально).
+ */
+function clientIp(request: NextRequest): string {
+  const cloudflare = request.headers.get("cf-connecting-ip")?.trim();
+  if (cloudflare) return cloudflare;
+  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  if (forwarded) return forwarded;
+  return request.headers.get("x-real-ip")?.trim() ?? "";
+}
+
 function buildForwardHeaders(request: NextRequest): Headers {
   const headers = new Headers();
 
@@ -67,6 +86,11 @@ function buildForwardHeaders(request: NextRequest): Headers {
     }
     headers.set(key, value);
   });
+
+  // Присланный браузером `x-client-ip` не пропускаем: адрес решает прокси.
+  headers.delete("x-client-ip");
+  const ip = clientIp(request);
+  if (ip) headers.set("x-client-ip", ip);
 
   return headers;
 }
