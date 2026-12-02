@@ -31,6 +31,14 @@ class DocumentParseError(ValueError):
     pass
 
 
+class StatementIncompleteError(DocumentParseError):
+    """Шаблон узнал выписку, но прочитал её не целиком.
+
+    Дальше по списку шаблонов не идём: общий разбор на чужой раскладке
+    соберёт часть строк, и неполный Excel будет выглядеть как настоящий.
+    """
+
+
 @dataclass(frozen=True)
 class ParserDefinition:
     key: str
@@ -70,9 +78,12 @@ def parse_statement_with_diagnostics(
         parser = by_key[selected_match.key]
         try:
             statement = parser.parse(filename, content)
+        except StatementIncompleteError:
+            raise
         except (DocumentParseError, ValueError) as exc:
             failures.append(str(exc))
             continue
+        _refuse_empty_with_moved_balance(statement, parser.label)
         selected_match.matched = True
         return statement, matches
 
@@ -80,6 +91,28 @@ def parse_statement_with_diagnostics(
         raise DocumentParseError(failures[-1])
     supported_labels = ", ".join(parser.label for parser in matched_extension)
     raise DocumentParseError(f"Документ не подошёл ни под один из доступных шаблонов: {supported_labels}.")
+
+
+def _refuse_empty_with_moved_balance(statement: ParsedStatement, label: str) -> None:
+    """Ни одной операции, а остаток за период изменился — значит, строки не прочитаны.
+
+    Так выписка Halyk на PyMuPDF 2.1 полторы недели уходила в пустой Excel:
+    шаблон узнал её по шапке, таблицу не прочитал, и ошибки не было.
+    """
+    if statement.transactions:
+        return
+    opening = statement.metadata.opening_balance
+    closing = statement.metadata.closing_balance
+    if opening is None or closing is None or abs(opening - closing) < 0.005:
+        return
+    def money(value: float) -> str:
+        return f"{value:,.2f}".replace(",", " ").replace(".", ",")
+
+    raise StatementIncompleteError(
+        f"Выписка узнана ({label}), но ни одной операции из неё не прочиталось, "
+        f"хотя остаток за период изменился с {money(opening)} до {money(closing)}. "
+        "Excel не собран — он был бы пустым."
+    )
 
 
 # Известные банки идут первыми, даже если их оценка чуть ниже адаптивной:

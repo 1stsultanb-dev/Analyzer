@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-from io import BytesIO
 from pathlib import Path
 
 import fitz
@@ -12,21 +11,37 @@ from app.schemas.statement import (
     StatementTotals,
     StatementTransaction,
 )
+from app.services.document_service import StatementIncompleteError
 
 _DATE_FULL_RE = re.compile(r"^\d{2}\.\d{2}\.\d{4}$")
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _PERIOD_RE = re.compile(r"с\s+(\d{2}\.\d{2}\.\d{4})\s+по\s+(\d{2}\.\d{2}\.\d{4})")
 _BALANCE_AMOUNT_RE = re.compile(r"([\d\s\xa0]+,\d{2})\s*KZT")
 
 _AUTOCONV_MARKER = "Автоконвертация"
 
-# Column indices inside the Halyk transaction table
-_COL_DATE_OP = 0
-_COL_DATE_PROC = 1
-_COL_DESCRIPTION = 2
-_COL_AMOUNT_OP = 3   # Сумма операции в валюте операции (e.g. -11.01 USD)
-_COL_CURRENCY = 4
-_COL_INCOME = 5
-_COL_EXPENSE = 6
+# Колонки таблицы ищутся по подписям шапки, а не по номерам: номер верен,
+# пока банк не добавил колонку. Подпись сравнивается без регистра и переносов
+# строк («Дата\nпроведения\nоперации» → «дата проведения операции»).
+_HEADER_ANCHORS: tuple[tuple[str, str], ...] = (
+    ("date_op", "дата проведения"),
+    ("date_proc", "дата обработки"),
+    ("description", "описание"),
+    ("amount_op", "сумма операции"),
+    ("currency", "валюта операции"),
+    ("income", "приход"),
+    ("expense", "расход"),
+    ("commission", "комиссия"),
+    ("account", "карточк"),
+)
+_REQUIRED_COLUMNS = frozenset(
+    {"date_op", "date_proc", "description", "amount_op", "currency", "income", "expense"}
+)
+
+# Слова одной строки ячейки: середины по высоте расходятся меньше чем на 2 pt.
+_LINE_TOLERANCE = 2.0
+
+_MINUS_SIGNS = str.maketrans({"−": "-", "–": "-", "­": "-"})
 
 
 def looks_like_halyk_personal(text: str) -> bool:
@@ -36,6 +51,9 @@ def looks_like_halyk_personal(text: str) -> bool:
     другая — дебет, кредит, контрагент, детали платежа. Её читает общий
     разбор и показывает видом для юрлица.
     """
+    # Пробелы приводятся к обычным: у Arial пробел и неразрывный пробел — один
+    # глиф, и из PDF он может прочитаться как U+00A0.
+    text = " ".join(text.split())
     return "Народный Банк Казахстана" in text and "Выписка по счету" in text and "ФИО" in text
 
 
@@ -53,10 +71,13 @@ def detect_halyk_fiz_statement(filename: str, content: bytes) -> float:
 
 def parse_halyk_fiz_statement(filename: str, content: bytes) -> ParsedStatement:
     doc = fitz.open(stream=content, filetype="pdf")
-    page0_text = doc[0].get_text("text")
-    transactions = _extract_transactions(doc)
-    doc.close()
+    try:
+        page0_text = doc[0].get_text("text").replace("\xa0", " ")
+        transactions, statement_totals = _extract_transactions(doc)
+    finally:
+        doc.close()
 
+    _check_against_statement_totals(transactions, statement_totals)
     totals = _calculate_totals(transactions)
     metadata = _extract_metadata(filename, page0_text, transactions, totals)
     return ParsedStatement(metadata=metadata, transactions=transactions)
@@ -133,55 +154,138 @@ def _extract_kzt_balance(text: str, label: str) -> float | None:
 # Transaction extraction
 # ---------------------------------------------------------------------------
 
-def _extract_transactions(doc: fitz.Document) -> list[StatementTransaction]:
+class _Layout:
+    """Какая колонка где — по шапке таблицы. Переносится на следующие страницы."""
+
+    def __init__(self, columns: dict[str, int], width: int) -> None:
+        self.columns = columns
+        self.width = width
+
+    def cells(self, row: list[str]) -> dict[str, str]:
+        return {key: row[index] if index < len(row) else "" for key, index in self.columns.items()}
+
+
+def _extract_transactions(
+    doc: fitz.Document,
+) -> tuple[list[StatementTransaction], dict[str, tuple[float, float]]]:
+    """Строки операций и строка «Всего» по валютам счёта.
+
+    От `find_tables()` берётся только сетка — где какая ячейка. Текст ячейки
+    собирается из слов страницы самостоятельно: `Table.extract()` в PyMuPDF
+    2.0–2.1 терял на этой выписке пробелы и сдвигал знаки препинания в конец
+    («30.11.2026» → «30112026\\n. .»), и выписка уходила в Excel пустой.
+    Слова и сетка от этой поломки не пострадали.
+    """
     transactions: list[StatementTransaction] = []
+    statement_totals: dict[str, tuple[float, float]] = {}
+    layout: _Layout | None = None
+    tables_seen = 0
+
     for page in doc:
-        transactions.extend(_extract_page_transactions(page))
-    return transactions
+        try:
+            tables = page.find_tables().tables
+        except Exception:
+            tables = []
+        if not tables:
+            continue
+        words = page.get_text("words")
+        for table in tables:
+            tables_seen += 1
+            for table_row in table.rows:
+                row = [_text_in(words, cell) if cell else "" for cell in table_row.cells]
+                header = _header_layout(row)
+                if header is not None:
+                    layout = header
+                    continue
+                if layout is None or len(row) != layout.width:
+                    continue
+                cells = layout.cells(row)
+                first = _first_line(cells["date_op"])
+                if _CURRENCY_RE.match(first):
+                    # «Всего:» печатается один раз на выписку; если банк
+                    # повторит его на каждой странице, берём первую.
+                    statement_totals.setdefault(
+                        first,
+                        (_parse_amount(cells["income"]), _parse_amount(cells["expense"])),
+                    )
+                    continue
+                tx = _row_to_transaction(cells)
+                if tx is not None:
+                    transactions.append(tx)
+
+    if layout is None:
+        found = "таблица без шапки" if tables_seen else "таблица не найдена"
+        raise StatementIncompleteError(
+            "Выписка Halyk узнана, но таблицу операций прочитать не удалось "
+            f"({found}). Excel не собран, чтобы не отдать пустой файл."
+        )
+    return transactions, statement_totals
 
 
-def _extract_page_transactions(page: fitz.Page) -> list[StatementTransaction]:
-    try:
-        tables = page.find_tables()
-        if tables.tables:
-            return _parse_table_rows(tables)
-    except Exception:
-        pass
-    return _parse_text_fallback(page)
+def _header_layout(row: list[str]) -> _Layout | None:
+    """Шапка — строка, где нашлись все обязательные подписи, каждая один раз.
 
-
-def _parse_table_rows(tables) -> list[StatementTransaction]:
-    transactions: list[StatementTransaction] = []
-    for table in tables.tables:
-        rows = table.extract()
-        for row in rows:
-            tx = _row_to_transaction(row)
-            if tx is not None:
-                transactions.append(tx)
-    return transactions
-
-
-def _row_to_transaction(row: list) -> StatementTransaction | None:
-    if not row or len(row) < 7:
+    Две колонки под одну подпись — отказ, а не выбор наугад.
+    """
+    normalized = [" ".join(cell.lower().split()) for cell in row]
+    found: dict[str, list[int]] = {}
+    for key, anchor in _HEADER_ANCHORS:
+        found[key] = [index for index, text in enumerate(normalized) if anchor in text]
+    if any(not found[key] for key in _REQUIRED_COLUMNS):
         return None
-    date_str = _cell(row, _COL_DATE_OP)
+    doubled = [key for key, indexes in found.items() if len(indexes) > 1]
+    if doubled:
+        raise StatementIncompleteError(
+            "В шапке выписки Halyk несколько колонок с одной подписью "
+            f"({', '.join(doubled)}) — непонятно, какую читать."
+        )
+    return _Layout({key: indexes[0] for key, indexes in found.items() if indexes}, len(row))
+
+
+def _text_in(words: list, bbox: tuple[float, float, float, float]) -> str:
+    """Текст ячейки из слов, чья середина внутри её рамки: строки через «\\n»."""
+    x0, y0, x1, y1 = bbox
+    inside = [
+        word for word in words
+        if x0 <= (word[0] + word[2]) / 2 <= x1 and y0 <= (word[1] + word[3]) / 2 <= y1
+    ]
+    inside.sort(key=lambda word: ((word[1] + word[3]) / 2, word[0]))
+    lines: list[tuple[float, list]] = []
+    for word in inside:
+        middle = (word[1] + word[3]) / 2
+        if lines and abs(middle - lines[-1][0]) <= _LINE_TOLERANCE:
+            lines[-1][1].append(word)
+        else:
+            lines.append((middle, [word]))
+    return "\n".join(
+        " ".join(str(word[4]) for word in sorted(line, key=lambda word: word[0]))
+        for _, line in lines
+    )
+
+
+def _first_line(text: str) -> str:
+    return text.split("\n", 1)[0].strip()
+
+
+def _row_to_transaction(cells: dict[str, str]) -> StatementTransaction | None:
+    date_str = _first_line(cells["date_op"])
     if not _DATE_FULL_RE.match(date_str):
         return None
 
-    description = _cell(row, _COL_DESCRIPTION).replace("\n", " ").strip()
+    description = cells["description"].replace("\n", " ").strip()
 
-    income_raw = _parse_amount(_cell(row, _COL_INCOME))
-    expense_raw = _parse_amount(_cell(row, _COL_EXPENSE))
+    income_raw = _parse_amount(cells["income"])
+    expense_raw = _parse_amount(cells["expense"])
     income_val = income_raw if income_raw > 0 else None
     expense_val = abs(expense_raw) if expense_raw < 0 else None
     amount = (income_val or 0.0) - (expense_val or 0.0)
-    currency_op = _cell(row, _COL_CURRENCY) or None
+    currency_op = cells["currency"].strip() or None
     date_short = _normalize_date(date_str)
-    processing_date = _normalize_date(_cell(row, _COL_DATE_PROC))
+    processing_date = _normalize_date(_first_line(cells["date_proc"]))
 
     if _AUTOCONV_MARKER in description:
         # Store the operation-currency amount in note for later KZT merging
-        op_amount = _parse_amount(_cell(row, _COL_AMOUNT_OP))
+        op_amount = _parse_amount(cells["amount_op"])
         return StatementTransaction(
             date=date_short,
             amount=amount,
@@ -214,120 +318,29 @@ def _row_to_transaction(row: list) -> StatementTransaction | None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Text-based fallback parser
-# ---------------------------------------------------------------------------
+def _check_against_statement_totals(
+    transactions: list[StatementTransaction],
+    statement_totals: dict[str, tuple[float, float]],
+) -> None:
+    """Сверка с банковской строкой «Всего»: приход и расход по всем валютам счёта.
 
-def _parse_text_fallback(page: fitz.Page) -> list[StatementTransaction]:
-    """Word-position-based reconstruction for pages where find_tables() fails."""
-    words = page.get_text("words")
-    if not words:
-        return []
-
-    # Group words into approximate rows by y0 coordinate (tolerance ±4pt)
-    row_map: dict[int, list[tuple[float, str]]] = {}
-    for x0, y0, _x1, _y1, word, *_ in words:
-        bucket = round(y0 / 4) * 4
-        row_map.setdefault(bucket, []).append((x0, word))
-
-    # Rebuild each row as ordered words
-    text_rows = []
-    for _y in sorted(row_map):
-        ordered = sorted(row_map[_y], key=lambda t: t[0])
-        text_rows.append(" ".join(w for _, w in ordered))
-
-    transactions: list[StatementTransaction] = []
-    current: list[str] = []
-
-    for line in text_rows:
-        first_token = line.split()[0] if line.split() else ""
-        if _DATE_FULL_RE.match(first_token):
-            if current:
-                tx = _parse_text_row(current)
-                if tx:
-                    transactions.append(tx)
-            current = [line]
-        elif current:
-            current.append(line)
-
-    if current:
-        tx = _parse_text_row(current)
-        if tx:
-            transactions.append(tx)
-
-    return transactions
-
-
-def _parse_text_row(chunks: list[str]) -> StatementTransaction | None:
-    combined = " ".join(chunks)
-    tokens = combined.split()
-    if len(tokens) < 9:
-        return None
-
-    date_str = tokens[0]
-    if not _DATE_FULL_RE.match(date_str):
-        return None
-
-    # Find currency token (KZT/USD/EUR) to locate amount boundaries
-    currency_idx = next(
-        (i for i, t in enumerate(tokens) if t in ("KZT", "USD", "EUR")),
-        None,
-    )
-    if currency_idx is None:
-        return None
-
-    # Tokens after currency: income, expense, commission, card
-    tail = tokens[currency_idx + 1:]
-    if len(tail) < 2:
-        return None
-
-    income_raw = _parse_amount(tail[0])
-    expense_raw = _parse_amount(tail[1])
-    income_val = income_raw if income_raw > 0 else None
-    expense_val = abs(expense_raw) if expense_raw < 0 else None
-
-    # Description is between date+processing_date (tokens[1]) and the amount token
-    amount_token = tokens[currency_idx - 1]
-    amount_start = 2  # skip date_op and date_proc
-    amount_end = tokens.index(amount_token) if amount_token in tokens else currency_idx - 1
-    description = " ".join(tokens[amount_start:amount_end])
-
-    amount = (income_val or 0.0) - (expense_val or 0.0)
-    date_short = _normalize_date(date_str)
-    processing_date = _normalize_date(tokens[1]) if len(tokens) > 1 and _DATE_FULL_RE.match(tokens[1]) else None
-    currency_op = tokens[currency_idx]
-
-    if _AUTOCONV_MARKER in description:
-        op_amount = _parse_amount(amount_token)  # tokens[currency_idx - 1] is the op amount
-        return StatementTransaction(
-            date=date_short,
-            amount=amount,
-            income=income_val,
-            expense=expense_val,
-            operation="autoconv",
-            detail=description,
-            details_operation=description,
-            direction="outflow" if expense_val else "inflow",
-            currency_op=currency_op,
-            processing_date=processing_date,
-            note=f"fx:{op_amount}",
-        )
-
-    direction = "inflow" if income_val else "outflow"
-    operation = _derive_operation(description)
-
-    return StatementTransaction(
-        date=date_short,
-        amount=amount,
-        income=income_val,
-        expense=expense_val,
-        operation=operation,
-        detail=description,
-        details_operation=f"{description} / {operation}" if operation else description,
-        direction=direction,
-        currency_op=currency_op,
-        processing_date=processing_date,
-        comment=f"Дата тр: {date_short}",
+    Строки, которые не прочитались или прочитались не так, иначе ушли бы в
+    Excel молча — цифры выглядят как цифры. Без строки «Всего» сверять не с чем.
+    """
+    if not statement_totals:
+        return
+    expected_income = round(sum(income for income, _ in statement_totals.values()), 2)
+    expected_expense = round(sum(abs(expense) for _, expense in statement_totals.values()), 2)
+    read_income = round(sum(tx.income or 0.0 for tx in transactions), 2)
+    read_expense = round(sum(tx.expense or 0.0 for tx in transactions), 2)
+    if abs(expected_income - read_income) < 0.005 and abs(expected_expense - read_expense) < 0.005:
+        return
+    raise StatementIncompleteError(
+        "Выписка Halyk прочитана не полностью: в строках операций "
+        f"приход {_money(read_income)} и расход {_money(read_expense)} "
+        f"({len(transactions)} опер.), а в строке «Всего» у банка — "
+        f"{_money(expected_income)} и {_money(expected_expense)}. "
+        "Excel не собран, чтобы не отдать неполные цифры."
     )
 
 
@@ -335,17 +348,17 @@ def _parse_text_row(chunks: list[str]) -> StatementTransaction | None:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _cell(row: list, idx: int) -> str:
-    if idx >= len(row):
-        return ""
-    val = row[idx]
-    return (val or "").strip()
+def _money(value: float) -> str:
+    return f"{value:,.2f}".replace(",", " ").replace(".", ",")
 
 
 def _parse_amount(s: str) -> float:
     if not s:
         return 0.0
-    cleaned = re.sub(r"[\s\xa0\u202f]", "", s).replace(",", ".")
+    # Минус бывает и не дефисом: знак U+2212, тире, а у Arial дефис и мягкий
+    # перенос U+00AD — один глиф, и из PDF он может прочитаться как перенос.
+    s = s.translate(_MINUS_SIGNS)
+    cleaned = re.sub(r"[\s\xa0 ]", "", s).replace(",", ".")
     try:
         return float(cleaned)
     except ValueError:

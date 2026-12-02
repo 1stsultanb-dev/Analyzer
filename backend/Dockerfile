@@ -14,8 +14,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements-prod.txt ./
-RUN pip install --no-cache-dir -r requirements-prod.txt
+# Версии — из constraints-prod.txt (снят с uv.lock): образ, собранный с нуля,
+# получает те же пакеты, на которых прошли тесты, а не свежие на день сборки.
+COPY requirements-prod.txt constraints-prod.txt ./
+RUN pip install --no-cache-dir -r requirements-prod.txt -c constraints-prod.txt
 
 COPY . .
 

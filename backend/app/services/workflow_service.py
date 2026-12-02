@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from app.schemas.statement import AppliedRuleInfo, MaterializeOCRReviewRequest, ParserMatch
-from app.services.document_service import DocumentParseError, parse_statement_with_diagnostics
+from app.services.document_service import (
+    DocumentParseError,
+    StatementIncompleteError,
+    parse_statement_with_diagnostics,
+)
 from app.services.ocr_mapping_template_service import (
     find_best_ocr_mapping_match,
     get_ocr_mapping_template,
@@ -20,6 +24,10 @@ def process_preview_workflow(filename: str, content: bytes) -> dict:
             "parser_key": statement.metadata.parser_key,
             "parser_matches": [item.model_dump(mode="json") for item in parser_matches],
         }
+    except StatementIncompleteError:
+        # Выписка узнана, но недочитана: распознавание скана собрало бы ту же
+        # неполную таблицу. Задача падает с понятной причиной.
+        raise
     except DocumentParseError:
         return process_ocr_review_workflow(filename, content)
 

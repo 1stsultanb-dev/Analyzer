@@ -44,6 +44,7 @@ from app.schemas.statement import (
 )
 from app.services.document_service import (
     DocumentParseError,
+    StatementIncompleteError,
     list_supported_parsers,
     parse_statement_with_diagnostics,
 )
@@ -100,9 +101,12 @@ def preview_transform(file: UploadFile = File(...)) -> PreviewResponse:
             content,
         )
     except DocumentParseError as exc:
-        review_response = _build_ocr_review_preview(file.filename or "uploaded-document", content)
-        if review_response is not None:
-            return review_response
+        # Узнанную, но недочитанную выписку не отдаём распознаванию скана:
+        # текст в ней есть, и OCR собрал бы такую же неполную таблицу.
+        if not isinstance(exc, StatementIncompleteError):
+            review_response = _build_ocr_review_preview(file.filename or "uploaded-document", content)
+            if review_response is not None:
+                return review_response
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     session_id = save_session(statement)

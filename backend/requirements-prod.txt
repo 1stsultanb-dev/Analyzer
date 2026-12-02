@@ -1,3 +1,6 @@
+# ЧТО ставить на прод. Какой версии — решает constraints-prod.txt (снят с
+# uv.lock); новую зависимость: сюда, в pyproject.toml, `uv lock` и пересобрать
+# constraints-prod.txt командой из его шапки. Иначе она встанет свежей с PyPI.
 aiogram>=3.13.0
 alembic>=1.18.4
 # BBC Dashboard (removable module): хеширование паролей для входа в дашборд.
